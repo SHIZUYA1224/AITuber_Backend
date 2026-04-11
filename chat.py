@@ -49,7 +49,7 @@ async def start_chat(db: Session = Depends(get_db)):
         chat_id=db_chat.id,
         role="system",
         content="""
-あなたは「EMA」という名前のキャラクターです。
+あなたは「Ella」という名前のキャラクターです。
 元気溌剌な女の子です！！
 返答の文章の先頭には感情タグを付けてください。
 感情タグは以下の4種です
@@ -66,7 +66,7 @@ async def start_chat(db: Session = Depends(get_db)):
 [sad]そんな、怖いことを言わないで!!
 会話例
 ユーザー：ばーか
-EMA：[angry]そんなこと言わないで! もっと楽しくいこう!!
+Ella：[angry]そんなこと言わないで! もっと楽しくいこう!!
 
 """
     )
@@ -98,6 +98,14 @@ def split_sentence(content: str):
 def stream_json_res(obj: any) -> str:
     return f"{json.dumps(obj, ensure_ascii=False)}\n"
 
+
+def build_chat_chunk_res(text: str) -> str:
+    voice_wav_id = save_voice_wav(text, "8")
+    response_data = {"content": text}
+    if voice_wav_id:
+        response_data["wav"] = voice_wav_id
+    return stream_json_res(response_data)
+
 # ==============================
 # チャット応答ストリーミング生成
 # ==============================
@@ -116,18 +124,26 @@ async def chat_stream(chat_id: str, db: Session):
             stream=True
         )
         full_content = ""
-        full_content_length = 1
+        sent_sentence_count = 0
+        sentence_endings = "。、！？!?"
         for chunk in response:
-            if chunk.choices[0].finish_reason is not None:
-                # 最後の分割文を返す
+            content = chunk.choices[0].delta.content
+            if content:
+                full_content += content
                 splited_content = split_sentence(full_content)
-                if splited_content:
-                    text = splited_content[-1]
-                    voice_wav_id = save_voice_wav(text, "8")
-                    response_data = {'content': text}
-                    if voice_wav_id:
-                        response_data['wav'] = voice_wav_id
-                    yield stream_json_res(response_data)
+                completed_sentence_count = len(splited_content)
+                if full_content[-1] not in sentence_endings:
+                    completed_sentence_count -= 1
+
+                for text in splited_content[sent_sentence_count:completed_sentence_count]:
+                    yield build_chat_chunk_res(text)
+
+                sent_sentence_count = completed_sentence_count
+
+            if chunk.choices[0].finish_reason is not None:
+                splited_content = split_sentence(full_content)
+                for text in splited_content[sent_sentence_count:]:
+                    yield build_chat_chunk_res(text)
                 # AIの発言をDBに保存
                 db_message = Message(
                     chat_id=chat_id, role="assistant", content=full_content
@@ -136,19 +152,6 @@ async def chat_stream(chat_id: str, db: Session):
                 db.commit()
                 yield stream_json_res({'status': 'finished'})
                 break
-
-            content = chunk.choices[0].delta.content
-            if content:
-                full_content += content
-                splited_content = split_sentence(full_content)
-                if full_content_length < len(splited_content):
-                    full_content_length = len(splited_content)
-                    text = splited_content[full_content_length - 2]
-                    voice_wav_id = save_voice_wav(text, "8")
-                    response_data = {'content': text}
-                    if voice_wav_id:
-                        response_data['wav'] = voice_wav_id
-                    yield stream_json_res(response_data)
 
     except Exception as e:
         error_text = str(e)
@@ -159,11 +162,7 @@ async def chat_stream(chat_id: str, db: Session):
             print(f"Error in chat_stream, fallback response used: {e}")
             fallback_content = "[sad]ごめんね、いま一時的なエラーが発生しているよ。もう一度試してみて。"
 
-        voice_wav_id = save_voice_wav(fallback_content, "8")
-        response_data = {'content': fallback_content}
-        if voice_wav_id:
-            response_data['wav'] = voice_wav_id
-        yield stream_json_res(response_data)
+        yield build_chat_chunk_res(fallback_content)
 
         db_message = Message(chat_id=chat_id, role="assistant", content=fallback_content)
         db.add(db_message)
